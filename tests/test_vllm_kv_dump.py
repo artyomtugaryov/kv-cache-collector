@@ -1,0 +1,409 @@
+"""CPU tests for kv_compress.vllm_kv_dump (no GPU, no model download).
+
+Scheduler planning runs on real vLLM `Request` / `SchedulerOutput` objects; the
+worker gathers from KV views built by vLLM's own `create_kv_cache_views` and is
+checked against how vLLM's attention backends read K and V from that view.
+
+    python -m pytest tests/test_vllm_kv_dump.py -q
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors import safe_open
+
+from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.sampling_params import SamplingParams
+from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheTensor,
+    MLAAttentionSpec,
+    create_kv_cache_views,
+)
+from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.request import Request
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
+
+from kv_compress.dump_report import report_dump  # noqa: E402
+from kv_compress.vllm_kv_dump import (  # noqa: E402
+    KVDumpConnector,
+    KVDumpMetadata,
+    chunk_path,
+)
+
+BLOCK = 16  # manager block size
+CHUNK = 64  # tokens per dumped chunk (small to keep tests fast)
+NUM_BLOCKS = 64
+
+
+def make_config(out_dir: Path, **extra) -> SimpleNamespace:
+    kv_transfer = KVTransferConfig(
+        kv_connector="KVDumpConnector",
+        kv_connector_module_path="kv_compress.vllm_kv_dump",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "output_dir": str(out_dir),
+            "chunk_size": CHUNK,
+            **extra,
+        },
+    )
+    return SimpleNamespace(
+        kv_transfer_config=kv_transfer,
+        model_config=SimpleNamespace(model="test/tiny", dtype=torch.bfloat16),
+        cache_config=SimpleNamespace(block_size=BLOCK, cache_dtype="auto"),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_rank=0
+        ),
+    )
+
+
+def kv_cache_config(specs: dict[str, object]) -> SimpleNamespace:
+    group = SimpleNamespace(kv_cache_specs=specs, block_size=BLOCK)
+    return SimpleNamespace(kv_cache_groups=[group])
+
+
+def new_request(req_id: str, prompt: list[int]) -> Request:
+    return Request(
+        request_id=req_id,
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(max_tokens=64),
+        pooling_params=None,
+    )
+
+
+class Engine:
+    """Drives the scheduler-side connector the way vLLM's scheduler does."""
+
+    def __init__(self, connector: KVDumpConnector):
+        self.connector = connector
+        self.block_tables: dict[str, list[int]] = {}
+        self.free = list(range(1, NUM_BLOCKS))  # block 0 is vLLM's null block
+
+    def add(self, request: Request, cached_tokens: int = 0, share_with=None):
+        """Admit `request`; with `share_with`, reuse its first blocks (prefix hit)."""
+        self.connector.on_new_request(request)
+        shared = []
+        if share_with is not None:
+            shared = self.block_tables[share_with][: cached_tokens // BLOCK]
+        self.block_tables[request.request_id] = list(shared)
+        request.num_computed_tokens = len(shared) * BLOCK
+        self.connector.update_state_after_alloc(request, None, 0)
+
+    def step(self, scheduled: dict[Request, int]) -> KVDumpMetadata:
+        for request, num_new in scheduled.items():
+            table = self.block_tables[request.request_id]
+            needed = -(-(request.num_computed_tokens + num_new) // BLOCK)
+            while len(table) < needed:
+                table.append(self.free.pop(0))
+        out = SchedulerOutput.make_empty()
+        out.num_scheduled_tokens = {r.request_id: n for r, n in scheduled.items()}
+        out.kv_connector_block_state = KVConnectorBlockState(
+            req_ids=set(out.num_scheduled_tokens),
+            resolve_block_ids=lambda rid: (list(self.block_tables[rid]),),
+            boundary_state_offloads={},
+        )
+        meta = self.connector.build_connector_meta(out)
+        for request, num_new in scheduled.items():  # _update_after_schedule
+            request.num_computed_tokens += num_new
+        return meta
+
+
+@pytest.fixture
+def scheduler(tmp_path):
+    return KVDumpConnector(
+        make_config(tmp_path), KVConnectorRole.SCHEDULER, kv_cache_config({})
+    )
+
+
+def test_chunked_prefill_decode_and_prefix_reuse(scheduler, tmp_path):
+    engine = Engine(scheduler)
+    prompt_a = list(range(1000, 1000 + 150))  # 2 full chunks + 22-token tail
+    a = new_request("a", prompt_a)
+    engine.add(a)
+
+    m1 = engine.step({a: 100})  # chunked prefill: only chunk 0 is complete
+    assert [(s.index, s.start, s.partial) for s in m1.saves] == [(0, 0, False)]
+    assert m1.saves[0].token_ids == prompt_a[:CHUNK]
+    table = engine.block_tables["a"]
+    assert m1.saves[0].slots[:3] == [table[0] * BLOCK + i for i in range(3)]
+    assert m1.saves[0].slots[-1] == table[3] * BLOCK + 15
+
+    m2 = engine.step({a: 50})  # prompt done: chunk 1 and the 22-token tail
+    assert [(s.index, s.start, s.partial) for s in m2.saves] == [
+        (1, 64, False),
+        (2, 128, True),
+    ]
+    assert len(m2.saves[1].token_ids) == 22
+
+    # Decode: chunk 2 completes once generated tokens fill positions 150..191.
+    for step in range(42):
+        a.append_output_token_ids(5000 + step)
+        meta = engine.step({a: 1})
+        expect = [(2, 128, False)] if step == 41 else []
+        assert [(s.index, s.start, s.partial) for s in meta.saves] == expect
+    a_chunk2 = meta.saves[0]
+    assert a_chunk2.token_ids[22:] == list(range(5000, 5042))
+
+    # Next agent step: same 150-token prefix (prefix-cache hit on 144 tokens).
+    b = new_request("b", prompt_a + [7] * 120)  # 270 tokens
+    engine.add(b, cached_tokens=144, share_with="a")
+    mb = engine.step({b: 126})
+    # Chunks 0 and 1 are already saved; chunk 2 differs from a's (tokens
+    # 150.. are new input, not a's outputs); chunk 3 and the tail are new.
+    assert [(s.index, s.partial) for s in mb.saves] == [(2, False), (3, False), (4, True)]
+    assert mb.saves[0].chunk_hash != a_chunk2.chunk_hash
+    assert mb.saves[0].parent_hash == a_chunk2.parent_hash  # same 128-token prefix
+
+    scheduler.request_finished(a, [])
+    scheduler.request_finished(b, [])
+    manifest = next((tmp_path / "requests").glob("*.jsonl"))
+    rec_a, rec_b = (json.loads(line) for line in manifest.read_text().splitlines())
+    assert rec_a["chunks"][:2] == rec_b["chunks"][:2]
+    assert len(rec_a["chunks"]) == 3 and rec_a["prompt_tail"]["num_tokens"] == 22
+    assert rec_b["chunks_reused"] == 2 and rec_b["chunks_written"] == 3
+    assert len(rec_b["chunks"]) == 4 and rec_b["prompt_tail"]["num_tokens"] == 14
+
+
+def test_no_decode_option(tmp_path):
+    conn = KVDumpConnector(
+        make_config(tmp_path, save_decode=False, save_prompt_tail=False),
+        KVConnectorRole.SCHEDULER,
+        kv_cache_config({}),
+    )
+    engine = Engine(conn)
+    a = new_request("a", list(range(100)))
+    engine.add(a)
+    assert [s.index for s in engine.step({a: 100}).saves] == [0]
+    for _ in range(40):
+        a.append_output_token_ids(1)
+        assert engine.step({a: 1}).saves == []
+
+
+def build_views(spec, layout: KVCacheLayout, num_layers: int, kernel_block=None):
+    page = spec.page_size_bytes
+    if layout.is_layer_compact:
+        layer_stride, block_stride = page * NUM_BLOCKS, page
+    else:
+        layer_stride, block_stride = page, page * num_layers
+    names = [f"model.layers.{i}.self_attn.attn" for i in range(num_layers)]
+    tensor = KVCacheTensor(
+        size=page * NUM_BLOCKS * num_layers,
+        layers=names,
+        layer_stride=layer_stride,
+        block_stride=block_stride,
+    )
+    raw = torch.zeros(tensor.size, dtype=torch.int8)
+    views = create_kv_cache_views(
+        raw, spec, NUM_BLOCKS, layout, tensor, kernel_block_size=kernel_block
+    )
+    torch.manual_seed(0)
+    for view in views:
+        view.copy_(torch.randn(view.shape).to(view.dtype))
+    return dict(zip(names, views, strict=True))
+
+
+def run_worker(tmp_path, specs, views, saves):
+    worker = KVDumpConnector(
+        make_config(tmp_path), KVConnectorRole.WORKER, kv_cache_config(specs)
+    )
+    worker.bind_connector_metadata(KVDumpMetadata(saves=saves))
+    for name, view in views.items():
+        worker.save_kv_layer(name, view, attn_metadata=None)
+    worker.wait_for_save()
+    worker.clear_connector_metadata()
+    worker.shutdown()  # flushes the writer thread
+    return worker
+
+
+def plan_two_requests(tmp_path):
+    scheduler = KVDumpConnector(
+        make_config(tmp_path), KVConnectorRole.SCHEDULER, kv_cache_config({})
+    )
+    engine = Engine(scheduler)
+    a, b = new_request("a", list(range(130))), new_request("b", list(range(200, 290)))
+    engine.add(a)
+    engine.add(b)
+    meta = engine.step({a: 130, b: 90})
+    return meta.saves
+
+
+@pytest.mark.parametrize(
+    "layout", [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC, KVCacheLayout.BLNHC]
+)
+@pytest.mark.parametrize("kernel_block", [None, 8])
+def test_worker_matches_vllm_attention_view(tmp_path, layout, kernel_block):
+    if kernel_block and not layout.is_layer_compact:
+        pytest.skip("vLLM splits blocks into kernel blocks only in layer-compact layouts")
+    spec = AttentionSpec(
+        block_size=BLOCK, num_kv_heads=2, head_size=8, dtype=torch.bfloat16
+    )
+    views = build_views(spec, layout, num_layers=3, kernel_block=kernel_block)
+    saves = plan_two_requests(tmp_path)
+    assert len(saves) == 5  # a: 2 chunks + tail, b: 1 chunk + tail
+    run_worker(tmp_path, {name: spec for name in views}, views, saves)
+
+    for save in saves:
+        path = chunk_path(str(tmp_path), save.chunk_hash, 0, 0)
+        with safe_open(path, "pt") as f:
+            meta = f.metadata()
+            assert meta["start"] == str(save.start)
+            assert meta["partial"] == ("1" if save.partial else "0")
+            assert f.get_tensor("token_ids").tolist() == save.token_ids
+            for name, view in views.items():
+                # How vLLM's FlashAttention/Triton backends read the cache:
+                # (B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))
+                key_cache, value_cache = view.transpose(1, 2).split(8, dim=-1)
+                n = view.shape[2]
+                slots = torch.tensor(save.slots)
+                want_k = key_cache[slots // n, slots % n]
+                want_v = value_cache[slots // n, slots % n]
+                assert torch.equal(f.get_tensor(f"{name}.key"), want_k)
+                assert torch.equal(f.get_tensor(f"{name}.value"), want_v)
+                assert f.get_tensor(f"{name}.key").shape == (len(save.slots), 2, 8)
+
+
+def test_worker_mla(tmp_path):
+    spec = MLAAttentionSpec(
+        block_size=BLOCK, num_kv_heads=1, head_size=24, dtype=torch.bfloat16
+    )
+    views = build_views(spec, KVCacheLayout.LBHNC, num_layers=2)
+    saves = plan_two_requests(tmp_path)
+    run_worker(tmp_path, {name: spec for name in views}, views, saves)
+    save = saves[0]
+    with safe_open(chunk_path(str(tmp_path), save.chunk_hash, 0, 0), "pt") as f:
+        for name, view in views.items():
+            slots = torch.tensor(save.slots)
+            want = view[slots // BLOCK, 0, slots % BLOCK]
+            assert torch.equal(f.get_tensor(f"{name}.kv_latent"), want)
+        assert json.loads(f.metadata()["layer_specs"])[name]["kind"] == "mla"
+
+
+SCRIPT = REPO_ROOT / "scripts" / "serve_kv_dump.sh"
+
+
+def run_script(*args: str, **env: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", str(SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHON": sys.executable, **env},
+        timeout=600,
+    )
+
+
+def test_script_dry_run(tmp_path):
+    out = run_script(
+        "--model=Qwen/Qwen3-0.6B",
+        "--kv-dir",
+        str(tmp_path / "kv dir"),
+        "--chunk-size",
+        "128",
+        "-tp",
+        "2",
+        "--no-save-decode",
+        "--max-model-len",
+        "4096",
+        "--dry-run",
+        "--",
+        "--served-model-name",
+        "my model",
+    )
+    assert out.returncode == 0, out.stderr
+    argv = shlex.split(out.stdout)
+    assert argv[0] == f"PYTHONPATH={REPO_ROOT}"
+    serve = argv[argv.index("serve") :]
+    assert serve[1] == "Qwen/Qwen3-0.6B"
+    assert serve[serve.index("--tensor-parallel-size") + 1] == "2"
+    assert serve[-4:] == ["--max-model-len", "4096", "--served-model-name", "my model"]
+    config = json.loads(serve[serve.index("--kv-transfer-config") + 1])
+    assert config["kv_connector_module_path"] == "kv_compress.vllm_kv_dump"
+    assert config["kv_connector_extra_config"] == {
+        "output_dir": str(tmp_path / "kv dir"),
+        "chunk_size": 128,
+        "save_decode": False,
+        "save_prompt_tail": True,
+    }
+    # vLLM resolves the connector class from this config.
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    assert KVConnectorFactory.get_connector_class(
+        KVTransferConfig(**config)
+    ) is KVDumpConnector
+
+
+def test_script_rejects_bad_arguments():
+    assert run_script("--dry-run").returncode == 2
+    assert run_script("--model", "m", "--chunk-size", "0", "--dry-run").returncode == 2
+
+
+def test_script_smoke_test_with_fake_server(tmp_path):
+    """--smoke-test end to end, with tests/fake_vllm_server.py as `vllm serve`."""
+    fake_python = tmp_path / "python"
+    fake_python.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "-m" && "$2" == "vllm.entrypoints.cli.main" ]]; then\n'
+        f'  exec "{sys.executable}" "{REPO_ROOT}/tests/fake_vllm_server.py" "${{@:3}}"\n'
+        "fi\n"
+        f'exec "{sys.executable}" "$@"\n'
+    )
+    fake_python.chmod(0o755)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    kv_dir = tmp_path / "kv"
+    out = run_script(
+        "--model", "fake/model", "--smoke-test", "--port", str(port),
+        "--host", "127.0.0.1", "--kv-dir", str(kv_dir), "--chunk-size", "64",
+        "--smoke-timeout", "300",
+        PYTHON=str(fake_python),
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "[smoke] request 2" in out.stdout and out.stdout.rstrip().endswith("OK")
+    assert "reused=0" in out.stdout and "chunks=" in out.stdout
+    assert not list(kv_dir.glob(".smoke-start-*"))  # marker cleaned up
+    with socket.socket() as sock:  # the server was stopped
+        assert sock.connect_ex(("127.0.0.1", port)) != 0
+    assert len(list((kv_dir / "runs").glob("*.json"))) == 1
+
+
+def test_scheduler_worker_end_to_end_and_smoke_report(tmp_path, capsys):
+    """Two agent steps sharing a prefix: files, manifest and the dump report."""
+    spec = AttentionSpec(
+        block_size=BLOCK, num_kv_heads=2, head_size=8, dtype=torch.bfloat16
+    )
+    views = build_views(spec, KVCacheLayout.LBHNC, num_layers=2)
+    scheduler = KVDumpConnector(
+        make_config(tmp_path), KVConnectorRole.SCHEDULER, kv_cache_config({})
+    )
+    engine = Engine(scheduler)
+    step1 = new_request("step1", list(range(300)))
+    engine.add(step1)
+    saves1 = engine.step({step1: 300}).saves
+    scheduler.request_finished(step1, [])
+    step2 = new_request("step2", list(range(300)) + list(range(900, 1000)))
+    engine.add(step2, cached_tokens=288, share_with="step1")
+    saves2 = engine.step({step2: 112}).saves
+    scheduler.request_finished(step2, [])
+    run_worker(tmp_path, {name: spec for name in views}, views, saves1 + saves2)
+
+    files = set((tmp_path / "chunks").glob("*/*.safetensors"))
+    assert len(files) == len(saves1) + len(saves2) == 5 + 3  # step 1: 4 + tail
+
+    manifests = set((tmp_path / "requests").glob("*.jsonl"))
+    assert report_dump(tmp_path, files, manifests, expect_reuse=True)
+    report = capsys.readouterr().out
+    assert "written=5 reused=0" in report and "written=3 reused=4" in report

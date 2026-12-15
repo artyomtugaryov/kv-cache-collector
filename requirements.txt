@@ -1,0 +1,6 @@
+# KV connector API is experimental: kv_compress/vllm_kv_dump.py targets this version.
+vllm==0.35.0
+safetensors
+numpy
+# tests
+pytest
