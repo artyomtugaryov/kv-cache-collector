@@ -14,7 +14,7 @@
 #   --model MODEL            HF model id or local path (required)
 #   --kv-dir DIR             output directory (default: <repo>/kv_cache,
 #                            <repo>/kv_cache_smoke_test with --smoke-test)
-#   --chunk-size N           tokens per saved chunk (default: 256)
+#   --chunk-size N           tokens per saved chunk (default: 4096)
 #   --host HOST              default: 0.0.0.0
 #   --port PORT              default: 8000
 #   -tp, --tensor-parallel-size N   default: 1
@@ -66,7 +66,7 @@ json_array() {
 
 MODEL=""
 KV_DIR=""
-CHUNK_SIZE=256
+CHUNK_SIZE=4096
 HOST="0.0.0.0"
 PORT=8000
 TP=1
@@ -232,7 +232,29 @@ test_prompt() {
   done
   printf '%s' "$out"
 }
-for request in "1 40 1" "2 52 16"; do
+json_int() { grep -o "\"$1\": *[0-9]*" | head -n 1 | grep -o '[0-9]*$'; }
+# Prints "<prompt tokens> <max model length>" for the prompt $1.
+tokenize() {
+  local response
+  response="$(curl -fsS -H 'Content-Type: application/json' \
+    -d "{\"model\":$(json_str "$MODEL_ID"),\"prompt\":\"$1\"}" "$BASE_URL/tokenize")" || return 1
+  printf '%s %s\n' "$(json_int count <<<"$response")" "$(json_int max_model_len <<<"$response")"
+}
+# Request 1 must fill at least one chunk (~1.1 chunks); request 2 is ~10% longer.
+if ! read -r sample_tokens max_len < <(tokenize "$(test_prompt 100)") || ((sample_tokens <= 0)); then
+  echo "[smoke] FAILED: /tokenize did not answer" >&2
+  exit 1
+fi
+lines1=$((CHUNK_SIZE * 110 / sample_tokens + 1)) # 100 sample lines, 1.1 chunks
+lines2=$((lines1 + lines1 / 10 + 1))
+read -r tokens2 _ < <(tokenize "$(test_prompt "$lines2")") ||
+  { echo "[smoke] FAILED: /tokenize did not answer" >&2; exit 1; }
+if ((tokens2 + 16 > max_len)); then
+  echo "[smoke] FAILED: --chunk-size $CHUNK_SIZE needs a ~$tokens2-token prompt, but the" \
+    "max model length is $max_len; use a smaller --chunk-size or larger --max-model-len" >&2
+  exit 1
+fi
+for request in "1 $lines1 1" "2 $lines2 16"; do
   read -r number lines max_tokens <<<"$request"
   payload="{\"model\":$(json_str "$MODEL_ID"),\"prompt\":\"$(test_prompt "$lines")\",\"max_tokens\":$max_tokens,\"temperature\":0}"
   response="$(curl -fsS -H 'Content-Type: application/json' -d "$payload" "$BASE_URL/v1/completions")" ||
@@ -241,11 +263,13 @@ for request in "1 40 1" "2 52 16"; do
   echo "[smoke] request $number: prompt_tokens=${tokens:-?}"
 done
 
-# Chunks are written by a background thread; wait until their number settles.
+# Chunks are written by a background thread; wait until their number settles
+# and no file is half-written.
 previous=-1
 for ((i = 0; i < 40; i++)); do
   count="$(find "$KV_DIR/chunks" -name '*.safetensors' -newer "$MARKER" 2>/dev/null | wc -l)"
-  if ((count > 0 && count == previous)); then break; fi
+  writing="$(find "$KV_DIR/chunks" -name '*.tmp-*' 2>/dev/null | wc -l)"
+  if ((count > 0 && count == previous && writing == 0)); then break; fi
   previous=$count
   sleep 3
 done

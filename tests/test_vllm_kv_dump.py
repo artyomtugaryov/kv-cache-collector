@@ -137,7 +137,7 @@ def test_chunked_prefill_decode_and_prefix_reuse(scheduler, tmp_path):
 
     m1 = engine.step({a: 100})  # chunked prefill: only chunk 0 is complete
     assert [(s.index, s.start, s.partial) for s in m1.saves] == [(0, 0, False)]
-    assert m1.saves[0].token_ids == prompt_a[:CHUNK]
+    assert len(m1.saves[0].slots) == CHUNK
     table = engine.block_tables["a"]
     assert m1.saves[0].slots[:3] == [table[0] * BLOCK + i for i in range(3)]
     assert m1.saves[0].slots[-1] == table[3] * BLOCK + 15
@@ -147,7 +147,7 @@ def test_chunked_prefill_decode_and_prefix_reuse(scheduler, tmp_path):
         (1, 64, False),
         (2, 128, True),
     ]
-    assert len(m2.saves[1].token_ids) == 22
+    assert len(m2.saves[1].slots) == 22
 
     # Decode: chunk 2 completes once generated tokens fill positions 150..191.
     for step in range(42):
@@ -156,7 +156,6 @@ def test_chunked_prefill_decode_and_prefix_reuse(scheduler, tmp_path):
         expect = [(2, 128, False)] if step == 41 else []
         assert [(s.index, s.start, s.partial) for s in meta.saves] == expect
     a_chunk2 = meta.saves[0]
-    assert a_chunk2.token_ids[22:] == list(range(5000, 5042))
 
     # Next agent step: same 150-token prefix (prefix-cache hit on 144 tokens).
     b = new_request("b", prompt_a + [7] * 120)  # 270 tokens
@@ -174,6 +173,7 @@ def test_chunked_prefill_decode_and_prefix_reuse(scheduler, tmp_path):
     rec_a, rec_b = (json.loads(line) for line in manifest.read_text().splitlines())
     assert rec_a["chunks"][:2] == rec_b["chunks"][:2]
     assert len(rec_a["chunks"]) == 3 and rec_a["prompt_tail"]["num_tokens"] == 22
+    assert rec_a["token_ids"] == prompt_a + list(range(5000, 5042))
     assert rec_b["chunks_reused"] == 2 and rec_b["chunks_written"] == 3
     assert len(rec_b["chunks"]) == 4 and rec_b["prompt_tail"]["num_tokens"] == 14
 
@@ -262,7 +262,8 @@ def test_worker_matches_vllm_attention_view(tmp_path, layout, kernel_block):
             meta = f.metadata()
             assert meta["start"] == str(save.start)
             assert meta["partial"] == ("1" if save.partial else "0")
-            assert f.get_tensor("token_ids").tolist() == save.token_ids
+            assert "token_ids" not in f.keys()  # KV tensors only
+            assert meta["num_tokens"] == str(len(save.slots))
             for name, view in views.items():
                 # How vLLM's FlashAttention/Triton backends read the cache:
                 # (B, H, N, 2*D) -> ((B, N, H, D), (B, N, H, D))
@@ -343,6 +344,13 @@ def test_script_dry_run(tmp_path):
     assert KVConnectorFactory.get_connector_class(
         KVTransferConfig(**config)
     ) is KVDumpConnector
+
+
+def test_script_default_chunk_size(tmp_path):
+    out = run_script("--model", "m", "--kv-dir", str(tmp_path), "--dry-run")
+    argv = shlex.split(out.stdout)
+    config = json.loads(argv[argv.index("--kv-transfer-config") + 1])
+    assert config["kv_connector_extra_config"]["chunk_size"] == 4096
 
 
 def test_script_rejects_bad_arguments():

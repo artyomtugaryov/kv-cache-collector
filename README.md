@@ -20,7 +20,7 @@ scripts/serve_kv_dump.sh --model Qwen/Qwen3-0.6B
 
 Агенты и бенчмарки подключаются к `http://<host>:8000/v1` как к обычному `vllm serve`.
 
-Опции скрипта (`--help`): `--kv-dir`, `--chunk-size` (256), `--host`, `--port`, `-tp`,
+Опции скрипта (`--help`): `--kv-dir`, `--chunk-size` (4096), `--host`, `--port`, `-tp`,
 `--batch-invariant` (одинаковые префиксы дают побитово одинаковый KV независимо от батча),
 `--no-save-decode`, `--no-prompt-tail`, `--enforce-eager`, `--smoke-test`, `--dry-run`.
 Всё после `--` и все неизвестные скрипту опции передаются в `vllm serve`, например
@@ -32,8 +32,8 @@ scripts/serve_kv_dump.sh --model Qwen/Qwen3-0.6B
 
 ```
 kv_cache/
-  chunks/ab/<hash>.tp0-pp0.safetensors   KV одного чанка (256 токенов) на одном GPU
-  requests/<время>-dp0-pid<N>.jsonl      по строке на запрос: список чанков по порядку
+  chunks/ab/<hash>.tp0-pp0.safetensors   KV одного чанка (4096 токенов) на одном GPU
+  requests/<время>-dp0-pid<N>.jsonl      по строке на запрос: чанки по порядку и токены
   runs/<время>-pid<N>.json               команда и параметры запуска
 ```
 
@@ -41,9 +41,11 @@ kv_cache/
 агента (system prompt, схемы инструментов, история) поэтому пишется один раз, а в
 манифесте запроса указывается ссылкой.
 
+В файлах чанков только тензоры KV. Токены лежат в манифесте запроса (`token_ids`):
+чанк `i` хранит KV токенов `token_ids[i * chunk_size : (i + 1) * chunk_size]`.
+
 Тензоры в файле чанка:
 
-- `token_ids` — `[T]`, int32;
 - `<layer>.key`, `<layer>.value` — `[T, H, D]` для каждого слоя внимания, в dtype кэша
   vLLM (обычно bf16); ключи после RoPE, как они лежат в кэше;
 - `<layer>.kv_latent` — `[T, C]` для MLA-моделей вместо `key`/`value`;
@@ -65,7 +67,7 @@ request = json.loads(manifest.read_text().splitlines()[0])
 chunk = request["chunks"][0]
 with safe_open(kv_dir / "chunks" / chunk[:2] / f"{chunk}.tp0-pp0.safetensors", "pt") as f:
     layers = json.loads(f.metadata()["layers"])
-    key = f.get_tensor(f"{layers[0]}.key")  # [256, H, D]
+    key = f.get_tensor(f"{layers[0]}.key")  # [4096, H, D]
 ```
 
 ## Ограничения
@@ -74,6 +76,9 @@ with safe_open(kv_dir / "chunks" / chunk[:2] / f"{chunk}.tp0-pp0.safetensors", "
   Гибриды с линейным вниманием или Mamba (Qwen3-Next, Qwen3.5) не поддерживаются.
 - Запросы с картинками и `prompt_embeds` не сохраняются.
 - Неполный последний чанк сгенерированного текста не сохраняется (хвост промпта сохраняется).
+- Хвост промпта (до `chunk_size - 1` токенов) пишется отдельным файлом на каждый запрос и не
+  переиспользуется следующим шагом агента. При чанках по 4096 хвосты могут занимать больше
+  места, чем полные чанки; для длинных агентских траекторий есть `--no-prompt-tail`.
 - При квантованном KV (`--kv-cache-dtype fp8`) сохраняется сырой кэш без масштабов.
 
 ## Тесты

@@ -9,15 +9,15 @@ Output directory layout::
       chunks/<h[:2]>/<h>.tp<T>-pp<P>.safetensors   one file per chunk and worker
       requests/<start>-dp<D>-pid<N>.jsonl          one line per finished request
 
-A chunk is `chunk_size` consecutive tokens of one sequence. Its id `h` is a
+A chunk is `chunk_size` (default 4096) consecutive tokens of one sequence. Its id `h` is a
 SHA-256 chain over the token ids of the chunk and of every chunk before it,
 seeded with the model, dtypes and parallel layout. Identical prefixes of
 different requests (e.g. the system prompt and tool schemas shared by all
 steps of an agent) therefore map to the same file, and each chunk is written
-once. The request manifest lists, in order, the chunk ids each request covers.
+once. The request manifest lists, in order, the chunk ids each request covers,
+and the request's token ids (chunk files hold KV tensors only).
 
-Each chunk file holds `token_ids` [T] (int32) and, for every attention layer
-of the worker, one of:
+Each chunk file holds, for every attention layer of the worker, one of:
 
     "<layer>.key" [T, H, D] and "<layer>.value" [T, H, Dv]
         standard attention; keys are stored after RoPE, exactly as in vLLM
@@ -41,7 +41,7 @@ Enable it with:
         "kv_role": "kv_producer",
         "kv_connector_extra_config": {"output_dir": "kv_cache"}}'
 
-Extra config keys: `output_dir` (default "kv_cache"), `chunk_size` (256),
+Extra config keys: `output_dir` (default "kv_cache"), `chunk_size` (4096),
 `save_decode` (true: also save chunks completed by generated tokens),
 `save_prompt_tail` (true: also save the incomplete last chunk of each prompt),
 `writer_queue_size` (4: steps whose KV may wait in host memory for the disk).
@@ -160,7 +160,6 @@ class ChunkSave:
     parent_hash: str  # chain digest of the previous chunk (or of the root)
     index: int  # chunk index within its sequence
     start: int  # position of the first token in the sequence
-    token_ids: list[int]
     slots: list[int]  # KV cache slot of each token: block_id * block_size + offset
     partial: bool  # True for the incomplete last chunk of a prompt
     num_prompt_tokens: int  # prompt length of the request that produced it
@@ -224,7 +223,7 @@ class KVDumpConnector(KVConnectorBase_V1):
         self._output_dir = os.path.abspath(
             os.path.expanduser(str(extra.get("output_dir", "kv_cache")))
         )
-        self._chunk_size = int(extra.get("chunk_size", 256))
+        self._chunk_size = int(extra.get("chunk_size", 4096))
         if self._chunk_size <= 0:
             raise ValueError("kv_connector_extra_config.chunk_size must be > 0")
         self._save_decode = _as_bool(extra.get("save_decode"), True)
@@ -545,7 +544,6 @@ class KVDumpConnector(KVConnectorBase_V1):
             parent_hash=parent_hash,
             index=index,
             start=start,
-            token_ids=[int(t) for t in req.all_token_ids[start:end]],
             slots=slots.tolist(),
             partial=partial,
             num_prompt_tokens=int(req.num_prompt_tokens),
@@ -582,6 +580,9 @@ class KVDumpConnector(KVConnectorBase_V1):
             "chunks_written": state.written,
             "chunks_reused": state.reused,
             "skipped": state.skip_reason,
+            # Prompt + generated tokens; chunk i holds the KV of
+            # token_ids[i * chunk_size : (i + 1) * chunk_size].
+            "token_ids": [int(t) for t in req.all_token_ids],
         }
         try:
             with open(self._manifest_path, "a", encoding="utf-8") as f:
@@ -784,9 +785,7 @@ class KVDumpConnector(KVConnectorBase_V1):
             num = len(save.slots)
             rows_slice = slice(offset, offset + num)
             offset += num
-            tensors: dict[str, torch.Tensor] = {
-                "token_ids": torch.tensor(save.token_ids, dtype=torch.int32)
-            }
+            tensors: dict[str, torch.Tensor] = {}
             kinds: dict[str, str] = {}
             for name in layer_names:
                 rows = job.layers[name][0][rows_slice]
@@ -821,7 +820,7 @@ class KVDumpConnector(KVConnectorBase_V1):
     def _chunk_metadata(
         self, save: ChunkSave, layer_names: list[str], kinds: dict[str, str]
     ) -> dict[str, str]:
-        end = save.start + len(save.token_ids)
+        end = save.start + len(save.slots)
         prompt_tokens = max(0, min(end, save.num_prompt_tokens) - save.start)
         specs = {
             name: {
@@ -846,7 +845,7 @@ class KVDumpConnector(KVConnectorBase_V1):
             "parent_hash": save.parent_hash,
             "chunk_index": str(save.index),
             "start": str(save.start),
-            "num_tokens": str(len(save.token_ids)),
+            "num_tokens": str(len(save.slots)),
             "chunk_size": str(self._chunk_size),
             "partial": "1" if save.partial else "0",
             "num_prompt_tokens_in_chunk": str(prompt_tokens),

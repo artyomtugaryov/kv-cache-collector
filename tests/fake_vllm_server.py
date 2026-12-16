@@ -1,6 +1,6 @@
 """Stand-in for `vllm serve` that lets tests run scripts/serve_kv_dump.sh on CPU.
 
-It accepts the same command line, serves /health, /v1/models and
+It accepts the same command line, serves /health, /v1/models, /tokenize and
 /v1/completions, and dumps KV with the real KVDumpConnector (scheduler and
 worker side) from random CPU KV views. Tokens are whitespace-separated words.
 """
@@ -131,14 +131,17 @@ def main(argv: list[str]) -> None:
                 self.send_error(404)
 
         def do_POST(self):  # noqa: N802
-            if self.path != "/v1/completions":
-                self.send_error(404)
-                return
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert body["model"] == model, body["model"]
-            n = engine.complete(body["prompt"])
-            self._send({"choices": [{"text": " ok"}],
-                        "usage": {"prompt_tokens": n, "completion_tokens": 1}})
+            if self.path == "/tokenize":
+                count = len(body["prompt"].split())
+                self._send({"count": count, "max_model_len": 1_000_000, "tokens": []})
+            elif self.path == "/v1/completions":
+                n = engine.complete(body["prompt"])
+                self._send({"choices": [{"text": " ok"}],
+                            "usage": {"prompt_tokens": n, "completion_tokens": 1}})
+            else:
+                self.send_error(404)
 
         def log_message(self, *args):
             pass
