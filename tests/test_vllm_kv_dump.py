@@ -358,20 +358,81 @@ def test_script_rejects_bad_arguments():
     assert run_script("--model", "m", "--chunk-size", "0", "--dry-run").returncode == 2
 
 
-def test_script_smoke_test_with_fake_server(tmp_path):
-    """--smoke-test end to end, with tests/fake_vllm_server.py as `vllm serve`."""
-    fake_python = tmp_path / "python"
-    fake_python.write_text(
-        "#!/usr/bin/env bash\n"
-        'if [[ "$1" == "-m" && "$2" == "vllm.entrypoints.cli.main" ]]; then\n'
-        f'  exec "{sys.executable}" "{REPO_ROOT}/tests/fake_vllm_server.py" "${{@:3}}"\n'
-        "fi\n"
-        f'exec "{sys.executable}" "$@"\n'
+SERVE = REPO_ROOT / "scripts" / "serve.sh"
+
+
+def serve_dry_run(model: str, *args: str) -> list[str]:
+    """The `vllm serve ...` arguments scripts/serve.sh would run."""
+    out = subprocess.run(
+        ["bash", str(SERVE), model, "--dry-run", *args],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHON": sys.executable},
+        timeout=60,
     )
-    fake_python.chmod(0o755)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    assert out.returncode == 0, out.stderr
+    argv = shlex.split(out.stdout)
+    return argv[argv.index("serve") :]
+
+
+def last_value(argv: list[str], option: str) -> str | None:
+    values = [argv[i + 1] for i, arg in enumerate(argv) if arg == option]
+    return values[-1] if values else None
+
+
+@pytest.mark.parametrize(
+    "model, tool_parser, reasoning_parser",
+    [
+        ("Qwen/Qwen3-8B", "hermes", "qwen3"),
+        ("/models/qwen3-0.6b", "hermes", "qwen3"),
+        ("Qwen/Qwen3-4B-Instruct-2507", "hermes", None),
+        ("Qwen/Qwen3-Coder-30B-A3B-Instruct", "qwen3_coder", None),
+        ("Qwen/Qwen2.5-7B-Instruct", "hermes", None),
+        ("meta-llama/Llama-3.1-8B-Instruct", "llama3_json", None),
+        ("meta-llama/Llama-4-Scout-17B-16E-Instruct", "llama4_pythonic", None),
+        ("mistralai/Devstral-Small-2507", "mistral", None),
+        ("openai/gpt-oss-20b", "openai", None),
+    ],
+)
+def test_serve_sh_agent_flags(model, tool_parser, reasoning_parser):
+    from vllm.reasoning import ReasoningParserManager
+    from vllm.tool_parsers import ToolParserManager
+
+    serve = serve_dry_run(model)
+    assert serve[1] == model and "--enable-auto-tool-choice" in serve
+    assert last_value(serve, "--tool-call-parser") == tool_parser
+    assert last_value(serve, "--reasoning-parser") == reasoning_parser
+    assert tool_parser in ToolParserManager.list_registered()
+    if reasoning_parser:
+        assert reasoning_parser in ReasoningParserManager.list_registered()
+    config = json.loads(last_value(serve, "--kv-transfer-config"))
+    assert config["kv_connector_extra_config"]["save_prompt_tail"] is False
+
+
+def test_serve_sh_caller_options_win():
+    serve = serve_dry_run(
+        "Qwen/Qwen3-8B", "--port", "8001", "--max-model-len", "16384",
+        "--", "--tool-call-parser", "qwen3_xml", "--served-model-name", "m",
+    )
+    assert last_value(serve, "--port") == "8001"
+    assert last_value(serve, "--max-model-len") == "16384"
+    assert last_value(serve, "--tool-call-parser") == "qwen3_xml"  # after hermes
+    assert serve[-2:] == ["--served-model-name", "m"]
+
+
+def test_serve_sh_usage():
+    def run(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", str(SERVE), *args], capture_output=True, text=True)
+
+    assert run().returncode == 2
+    assert run("--port", "1").returncode == 2  # MODEL comes first
+    usage = run("-h")
+    assert usage.returncode == 0 and "--tool-call-parser" in usage.stdout
+
+
+def test_script_smoke_test_with_fake_server(tmp_path, fake_python, free_port):
+    """--smoke-test end to end, with tests/fake_vllm_server.py as `vllm serve`."""
+    port = free_port
     kv_dir = tmp_path / "kv"
     out = run_script(
         "--model", "fake/model", "--smoke-test", "--port", str(port),

@@ -1,17 +1,21 @@
 """Stand-in for `vllm serve` that lets tests run scripts/serve_kv_dump.sh on CPU.
 
-It accepts the same command line, serves /health, /v1/models, /tokenize and
-/v1/completions, and dumps KV with the real KVDumpConnector (scheduler and
-worker side) from random CPU KV views. Tokens are whitespace-separated words.
+It accepts the same command line, serves /health, /v1/models, /tokenize,
+/v1/completions and /v1/chat/completions, and dumps KV with the real
+KVDumpConnector (scheduler and worker side) from random CPU KV views. Tokens
+are whitespace-separated words. The chat "model" is a scripted agent: its n-th
+reply runs AGENT_COMMANDS[n], as a tool call when the request has tools.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import signal
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,6 +35,15 @@ from kv_compress.vllm_kv_dump import KVDumpConnector, KVDumpMetadata  # noqa: E4
 BLOCK = 16
 NUM_BLOCKS = 512
 LAYERS = [f"model.layers.{i}.self_attn.attn" for i in range(2)]
+# Look around, fix calc.py of tests/test_mini_swe_local.py, submit. The
+# environment can replace them (FAKE_AGENT_COMMANDS, a JSON list) and ask for
+# the request bodies (FAKE_REQUEST_LOG, a JSONL file).
+AGENT_COMMANDS = json.loads(os.environ.get("FAKE_AGENT_COMMANDS", "null")) or [
+    'ls && command -v python && echo "HOME=$HOME" && echo "TOKEN=${FAKE_SECRET:-unset}"',
+    "sed -i 's/a - b/a + b/' calc.py && git diff -- calc.py > patch.txt",
+    "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt",
+]
+REQUEST_LOG = os.environ.get("FAKE_REQUEST_LOG")
 
 
 def option(argv: list[str], name: str, default: str) -> str:
@@ -105,6 +118,28 @@ class FakeVLLM:
         assert isinstance(meta, KVDumpMetadata)
         return len(tokens)
 
+    def chat(self, body: dict) -> dict:
+        messages, tools = body["messages"], body.get("tools")
+        step = sum(m["role"] == "assistant" for m in messages)
+        command = AGENT_COMMANDS[min(step, len(AGENT_COMMANDS) - 1)]
+        # One JSON per message, so the next step's prompt extends this one.
+        n = self.complete(" ".join(json.dumps(x) for x in [tools, *messages]))
+        message = {"role": "assistant", "content": f"THOUGHT: step {step}."}
+        if tools:
+            function = {"name": "bash", "arguments": json.dumps({"command": command})}
+            message["tool_calls"] = [
+                {"id": f"call_{step}", "type": "function", "function": function}
+            ]
+        else:
+            message["content"] += f"\n\n```mswea_bash_command\n{command}\n```"
+        return {
+            "id": f"chatcmpl-{self.count}", "object": "chat.completion",
+            "created": int(time.time()), "model": body["model"],
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": "tool_calls" if tools else "stop"}],
+            "usage": {"prompt_tokens": n, "completion_tokens": 8, "total_tokens": n + 8},
+        }  # fmt: skip
+
 
 def main(argv: list[str]) -> None:
     assert argv[0] == "serve", argv
@@ -132,6 +167,9 @@ def main(argv: list[str]) -> None:
 
         def do_POST(self):  # noqa: N802
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if REQUEST_LOG:
+                with Path(REQUEST_LOG).open("a") as log:
+                    log.write(json.dumps({"path": self.path, "body": body}) + "\n")
             assert body["model"] == model, body["model"]
             if self.path == "/tokenize":
                 count = len(body["prompt"].split())
@@ -140,6 +178,8 @@ def main(argv: list[str]) -> None:
                 n = engine.complete(body["prompt"])
                 self._send({"choices": [{"text": " ok"}],
                             "usage": {"prompt_tokens": n, "completion_tokens": 1}})
+            elif self.path == "/v1/chat/completions":
+                self._send(engine.chat(body))
             else:
                 self.send_error(404)
 
@@ -147,7 +187,7 @@ def main(argv: list[str]) -> None:
             pass
 
     address = (option(argv, "--host", "127.0.0.1"), int(option(argv, "--port", "8000")))
-    server = HTTPServer(address, Handler)
+    server = ThreadingHTTPServer(address, Handler)
 
     def stop(*_):
         threading.Thread(target=server.shutdown, daemon=True).start()

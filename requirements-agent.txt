@@ -1,0 +1,3 @@
+# Agent side, installed by scripts/run_mini_swe_agent.sh into .venv-agent
+# (separate from vLLM). kv_compress/mini_swe_local.py is written for 2.4.x.
+mini-swe-agent==2.4.6
