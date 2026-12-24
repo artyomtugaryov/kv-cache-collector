@@ -6,9 +6,10 @@
 #
 # Runs scripts/serve_kv_dump.sh --model MODEL --no-prompt-tail with the vLLM
 # flags --enable-auto-tool-choice --tool-call-parser P, where P follows the
-# model name: Qwen3-Coder qwen3_coder, other Qwen hermes, Llama 4
-# llama4_pythonic, Llama llama3_json, Mistral/Devstral mistral, gpt-oss openai,
-# anything else hermes. Qwen3 thinking models also get --reasoning-parser qwen3.
+# model name: Qwen3-Coder, Qwen3.5 and later qwen3_coder, other Qwen hermes,
+# Llama 4 llama4_pythonic, Llama llama3_json, Mistral/Devstral mistral, gpt-oss
+# openai, anything else hermes. Qwen3 thinking models (Qwen3.5 included) also
+# get --reasoning-parser qwen3.
 #
 # Options before `--` go to serve_kv_dump.sh (--port, --kv-dir, -tp,
 # --chunk-size, --dry-run, ...), the rest to `vllm serve`. Both come after the
@@ -31,7 +32,7 @@ shift
 
 name="$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]')"
 case "$name" in
-  *qwen3-coder* | *qwen3_coder*) tool_parser=qwen3_coder ;;
+  *qwen3-coder* | *qwen3_coder* | *qwen3.[5-9]*) tool_parser=qwen3_coder ;;
   *qwen*) tool_parser=hermes ;;
   *llama-4* | *llama4*) tool_parser=llama4_pythonic ;;
   *llama*) tool_parser=llama3_json ;;

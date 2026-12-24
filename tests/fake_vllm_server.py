@@ -25,7 +25,13 @@ from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheTensor, create_kv_cache_views
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheGroup,
+    KVCacheTensor,
+    create_kv_cache_views,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import Request
 
@@ -63,13 +69,10 @@ class FakeVLLM:
         spec = AttentionSpec(
             block_size=BLOCK, num_kv_heads=2, head_size=8, dtype=torch.bfloat16
         )
-        specs = SimpleNamespace(
-            kv_cache_groups=[
-                SimpleNamespace(
-                    kv_cache_specs={name: spec for name in LAYERS}, block_size=BLOCK
-                )
-            ]
+        group = KVCacheGroup(
+            {name: spec for name in LAYERS}, FullAttentionManager.config(), BLOCK
         )
+        specs = SimpleNamespace(kv_cache_groups=[group])
         self.scheduler = KVDumpConnector(config, KVConnectorRole.SCHEDULER, specs)
         self.worker = KVDumpConnector(config, KVConnectorRole.WORKER, specs)
         page = spec.page_size_bytes

@@ -17,7 +17,7 @@ steps of an agent) therefore map to the same file, and each chunk is written
 once. The request manifest lists, in order, the chunk ids each request covers,
 and the request's token ids (chunk files hold KV tensors only).
 
-Each chunk file holds, for every attention layer of the worker, one of:
+Each chunk file holds, for every full-attention layer of the worker, one of:
 
     "<layer>.key" [T, H, D] and "<layer>.value" [T, H, Dv]
         standard attention; keys are stored after RoPE, exactly as in vLLM
@@ -27,12 +27,20 @@ Each chunk file holds, for every attention layer of the worker, one of:
         cache formats this connector does not unpack (e.g. some quantized
         KV caches): the raw rows of vLLM's [blocks, heads, tokens, C] view
 
+Hybrid models run with vLLM's hybrid KV cache manager (the connector supports
+it), which gives every kind of layer its own KV cache group and block table.
+Only full-attention groups are dumped: Mamba / linear-attention layers (e.g.
+the Gated DeltaNet layers of Qwen3.5 and Qwen3-Next) keep one recurrent state
+per request instead of per-token KV, and vLLM frees the KV of sliding-window
+layers outside their window (start vLLM with --disable-hybrid-kv-cache-manager
+to keep and dump it; not possible when the model also has Mamba layers).
+
 String metadata in the safetensors header describes the chunk (see
 `KVDumpConnector._chunk_metadata`).
 
-Written against vLLM 0.35 (`KVConnectorBase_V1`, standardized per-layer
-`[B, H, N, C]` KV views). The KV connector API is experimental and changes
-between vLLM releases.
+Written against vLLM 0.35 (`KVConnectorBase_V1`, `SupportsHMA`, standardized
+per-layer `[B, H, N, C]` KV views). The KV connector API is experimental and
+changes between vLLM releases.
 
 Enable it with:
 
@@ -70,6 +78,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
+    SupportsHMA,
 )
 from vllm.logger import init_logger
 
@@ -147,6 +156,56 @@ def _dtype_name(dtype: Any) -> str:
     return str(dtype).replace("torch.", "")
 
 
+# KV cache managers that keep the KV of every token of a request in its blocks.
+_FULL_KV_MANAGERS = frozenset({"FullAttentionManager", "SinkFullAttentionManager"})
+# Managers that free (or overwrite) the KV of tokens outside an attention window.
+_WINDOW_MANAGERS = frozenset(
+    {
+        "SlidingWindowManager",
+        "DFlashSlidingWindowManager",
+        "ChunkedLocalAttentionManager",
+        "RSWAManager",
+        "CircularBufferManager",
+    }
+)
+
+
+def _group_kind(group: Any) -> str:
+    """What a KV cache group holds; only "kv" groups are dumped.
+
+    "kv": full attention (dense or MLA), the KV of every token stays in the
+    group's blocks; "state": Mamba / linear attention, one recurrent state per
+    request; "window": sliding-window or chunked-local attention, whose KV vLLM
+    frees outside the window; "other": any other cache.
+    """
+    from vllm.v1.kv_cache_interface import AttentionSpec, HiddenStateCacheSpec, MambaSpec
+
+    specs = list(group.kv_cache_specs.values())
+    if any(isinstance(spec, MambaSpec) for spec in specs):
+        return "state"
+    manager = getattr(getattr(group, "manager_cls", None), "__name__", None)
+    if manager in _WINDOW_MANAGERS:
+        return "window"
+    if manager not in (None, *_FULL_KV_MANAGERS):
+        return "other"
+    if str(getattr(group, "role", "default")) != "default":
+        return "other"  # e.g. a HiSparse indexer cache
+    if not all(
+        isinstance(spec, AttentionSpec) and not isinstance(spec, HiddenStateCacheSpec)
+        for spec in specs
+    ):
+        return "other"
+    return "kv"
+
+
+def _dumped_groups(kv_cache_config: KVCacheConfig | None) -> list[int]:
+    """Indices of the KV cache groups whose KV is dumped."""
+    if kv_cache_config is None:
+        return [0]  # vLLM without a KV cache config here: a single group
+    groups = kv_cache_config.kv_cache_groups
+    return [i for i, group in enumerate(groups) if _group_kind(group) == "kv"]
+
+
 # ---------------------------------------------------------------------------
 # Scheduler -> worker metadata
 # ---------------------------------------------------------------------------
@@ -160,7 +219,10 @@ class ChunkSave:
     parent_hash: str  # chain digest of the previous chunk (or of the root)
     index: int  # chunk index within its sequence
     start: int  # position of the first token in the sequence
-    slots: list[int]  # KV cache slot of each token: block_id * block_size + offset
+    num_tokens: int
+    # KV cache group -> KV cache slot of each token in that group's blocks
+    # (block_id * block_size + offset); one entry per dumped group.
+    slots: dict[int, list[int]]
     partial: bool  # True for the incomplete last chunk of a prompt
     num_prompt_tokens: int  # prompt length of the request that produced it
     request_id: str
@@ -181,7 +243,8 @@ class _RequestState:
     tail_done: bool = False
     written: int = 0  # chunks this request sent to disk
     reused: int = 0  # chunks that were already on disk
-    block_ids: list[int] | None = None  # fallback when vLLM gives no block state
+    # Block table per KV cache group; fallback when vLLM gives no block state.
+    block_ids: list[list[int]] | None = None
     skip_reason: str | None = None
 
 
@@ -207,8 +270,12 @@ class _WriteJob:
 # ---------------------------------------------------------------------------
 
 
-class KVDumpConnector(KVConnectorBase_V1):
-    """Writes every KV chunk vLLM computes to safetensors files; loads nothing."""
+class KVDumpConnector(KVConnectorBase_V1, SupportsHMA):
+    """Writes every KV chunk vLLM computes to safetensors files; loads nothing.
+
+    SupportsHMA keeps vLLM's hybrid KV cache manager on, which models with
+    Mamba / linear-attention layers (Qwen3.5, Qwen3-Next, ...) need to start.
+    """
 
     def __init__(
         self,
@@ -279,21 +346,21 @@ class KVDumpConnector(KVConnectorBase_V1):
 
     def _init_scheduler(self, vllm_config: VllmConfig) -> None:
         groups = (
-            self._kv_cache_config.kv_cache_groups
+            list(self._kv_cache_config.kv_cache_groups)
             if self._kv_cache_config is not None
             else []
         )
-        if len(groups) > 1:
+        self._save_groups = _dumped_groups(self._kv_cache_config)
+        if not self._save_groups:
             raise ValueError(
-                "KVDumpConnector supports models with a single KV cache group "
-                f"(got {len(groups)}). Use --disable-hybrid-kv-cache-manager or a "
-                "model without hybrid (sliding window / linear attention) layers."
+                "KVDumpConnector: the model has no full-attention layers, so there "
+                "is no per-token KV cache to dump (KV cache groups: "
+                f"{[_group_kind(g) for g in groups]})."
             )
-        self._block_size = (
-            int(groups[0].block_size)
-            if groups
-            else int(vllm_config.cache_config.block_size)
-        )
+        self._block_sizes = [int(g.block_size) for g in groups] or [
+            int(vllm_config.cache_config.block_size)
+        ]
+        self._log_skipped_layers(groups)
         self._requests: dict[str, _RequestState] = {}
         self._known_chunks: set[str] = set()
         self._root_prefix = (
@@ -311,16 +378,48 @@ class KVDumpConnector(KVConnectorBase_V1):
             f"{time.strftime('%Y%m%d-%H%M%S')}-dp{dp_rank}-pid{os.getpid()}.jsonl",
         )
         logger.info(
-            "KVDumpConnector: saving KV of %s to %s (chunk_size=%d, block_size=%d, "
-            "save_decode=%s, save_prompt_tail=%s); request manifest: %s",
+            "KVDumpConnector: saving KV of %s to %s (chunk_size=%d, KV cache "
+            "groups %s with block sizes %s, save_decode=%s, save_prompt_tail=%s); "
+            "request manifest: %s",
             self._model,
             self._output_dir,
             self._chunk_size,
-            self._block_size,
+            self._save_groups,
+            [self._block_sizes[g] for g in self._save_groups],
             self._save_decode,
             self._save_prompt_tail,
             self._manifest_path,
         )
+
+    @staticmethod
+    def _log_skipped_layers(groups: list[Any]) -> None:
+        skipped: dict[str, list[str]] = {}
+        for group in groups:
+            kind = _group_kind(group)
+            if kind != "kv":
+                skipped.setdefault(kind, []).extend(group.kv_cache_specs)
+        if "state" in skipped:
+            logger.info(
+                "KVDumpConnector: %d Mamba / linear-attention layers keep one "
+                "recurrent state per request instead of per-token KV; they are "
+                "not dumped.",
+                len(skipped["state"]),
+            )
+        if "window" in skipped:
+            logger.warning(
+                "KVDumpConnector: %d sliding-window / chunked-local attention "
+                "layers are not dumped: with the hybrid KV cache manager vLLM "
+                "frees their KV outside the window. Start vLLM with "
+                "--disable-hybrid-kv-cache-manager to keep and dump it (not "
+                "possible if the model also has Mamba / linear-attention layers).",
+                len(skipped["window"]),
+            )
+        if "other" in skipped:
+            logger.warning(
+                "KVDumpConnector: layers %s have no per-token KV cache that this "
+                "connector reads; they are not dumped.",
+                skipped["other"],
+            )
 
     def _root_digest(self, request: Request) -> bytes:
         h = hashlib.sha256(self._root_prefix)
@@ -407,7 +506,7 @@ class KVDumpConnector(KVConnectorBase_V1):
         if not self._save_decode:
             limit = min(limit, req.num_prompt_tokens)
 
-        block_ids: list[int] | None = None
+        block_ids: Sequence[list[int]] | None = None  # per KV cache group
         num_full = limit // size
         if num_full > state.next_chunk:
             self._extend_digests(state, num_full)
@@ -492,12 +591,13 @@ class KVDumpConnector(KVConnectorBase_V1):
             return True
         return False
 
-    def _block_ids(self, state: _RequestState, block_state: Any) -> list[int]:
+    def _block_ids(self, state: _RequestState, block_state: Any) -> Sequence[list[int]]:
+        """The request's block table of every KV cache group."""
         req_id = state.request.request_id
         if block_state is not None:
             groups = block_state.get_block_ids(req_id)
             if groups is not None:
-                return list(groups[0])
+                return groups
         if state.block_ids is not None:
             return state.block_ids
         raise RuntimeError(f"block table of request {req_id} is unknown")
@@ -507,7 +607,7 @@ class KVDumpConnector(KVConnectorBase_V1):
         for new_req in scheduler_output.scheduled_new_reqs:
             state = self._requests.get(new_req.req_id)
             if state is not None:
-                state.block_ids = list(new_req.block_ids[0])
+                state.block_ids = [list(ids) for ids in new_req.block_ids]
         cached = scheduler_output.scheduled_cached_reqs
         for i, req_id in enumerate(cached.req_ids):
             state = self._requests.get(req_id)
@@ -515,8 +615,9 @@ class KVDumpConnector(KVConnectorBase_V1):
             if state is None or new_block_ids is None:
                 continue
             if state.block_ids is None:
-                state.block_ids = []
-            state.block_ids.extend(new_block_ids[0])
+                state.block_ids = [[] for _ in new_block_ids]
+            for table, ids in zip(state.block_ids, new_block_ids, strict=True):
+                table.extend(ids)
 
     def _make_save(
         self,
@@ -526,25 +627,29 @@ class KVDumpConnector(KVConnectorBase_V1):
         index: int,
         start: int,
         end: int,
-        block_ids: list[int],
+        block_ids: Sequence[list[int]],
         partial: bool,
     ) -> ChunkSave:
-        block_size = self._block_size
-        needed = (end - 1) // block_size + 1
-        if len(block_ids) < needed:
-            raise RuntimeError(
-                f"request {req.request_id} holds {len(block_ids)} blocks, "
-                f"tokens up to {end} need {needed}"
-            )
         positions = np.arange(start, end, dtype=np.int64)
-        blocks = np.asarray(block_ids, dtype=np.int64)
-        slots = blocks[positions // block_size] * block_size + positions % block_size
+        slots: dict[int, list[int]] = {}
+        for group in self._save_groups:
+            block_size = self._block_sizes[group]
+            needed = (end - 1) // block_size + 1
+            if len(block_ids[group]) < needed:
+                raise RuntimeError(
+                    f"request {req.request_id} holds {len(block_ids[group])} blocks "
+                    f"in KV cache group {group}, tokens up to {end} need {needed}"
+                )
+            blocks = np.asarray(block_ids[group], dtype=np.int64)
+            group_slots = blocks[positions // block_size] * block_size
+            slots[group] = (group_slots + positions % block_size).tolist()
         return ChunkSave(
             chunk_hash=chunk_hash,
             parent_hash=parent_hash,
             index=index,
             start=start,
-            slots=slots.tolist(),
+            num_tokens=end - start,
+            slots=slots,
             partial=partial,
             num_prompt_tokens=int(req.num_prompt_tokens),
             request_id=req.request_id,
@@ -556,7 +661,13 @@ class KVDumpConnector(KVConnectorBase_V1):
         state = self._requests.pop(request.request_id, None)
         if state is not None:
             self._write_manifest(state)
-        return False, None
+        return False, None  # the KV was copied at save time: free blocks now
+
+    def request_finished_all_groups(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        # vLLM calls this instead of request_finished when HMA is on.
+        return self.request_finished(request, [])
 
     def _write_manifest(self, state: _RequestState) -> None:
         req = state.request
@@ -597,11 +708,24 @@ class KVDumpConnector(KVConnectorBase_V1):
     def _init_worker(self, extra: dict[str, Any]) -> None:
         self._tp_rank, self._pp_rank = _parallel_ranks()
         self._layer_info = self._build_layer_info()
+        groups = (
+            self._kv_cache_config.kv_cache_groups
+            if self._kv_cache_config is not None
+            else []
+        )
+        # Layer -> its KV cache group, for the layers of dumped groups.
+        save_groups = set(_dumped_groups(self._kv_cache_config))
+        self._layer_group: dict[str, int] = {
+            name: index
+            for index, group in enumerate(groups)
+            if index in save_groups
+            for name in group.kv_cache_specs
+        }
         self._step_meta_id: int | None = None
         self._step_saves: list[ChunkSave] = []
         self._pending: dict[str, tuple[torch.Tensor, Any]] = {}
-        self._seen_ptrs: dict[int, str] = {}
-        self._slot_cache: dict[torch.device, torch.Tensor] = {}
+        self._seen_ptrs: dict[tuple[int, int], str] = {}
+        self._slot_cache: dict[tuple[torch.device, int], torch.Tensor] = {}
         self._write_errors = 0
         self._closed = False
         self._queue: queue.Queue[_WriteJob | None] = queue.Queue(
@@ -678,6 +802,12 @@ class KVDumpConnector(KVConnectorBase_V1):
             return
         if id(meta) != self._step_meta_id:
             self._start_step(meta)
+        if self._kv_cache_config is None:
+            group = 0
+        elif (group := self._layer_group.get(layer_name)) is None:
+            # Not in a dumped group: sliding window under HMA, or a layer that
+            # reads the KV cache of another layer. (Mamba layers never get here.)
+            return
         if not isinstance(kv_layer, torch.Tensor) or kv_layer.dim() != 4:
             self._warn_once(
                 "shape",
@@ -690,11 +820,12 @@ class KVDumpConnector(KVConnectorBase_V1):
         info = self._layer_info.get(layer_name)
         if info is not None and info.kind == "skip":
             return
-        ptr = kv_layer.data_ptr()
-        owner = self._seen_ptrs.setdefault(ptr, layer_name)
+        # The same view twice within a group: a layer sharing another's KV.
+        # (Under HMA one buffer holds a layer of every group, at other blocks.)
+        owner = self._seen_ptrs.setdefault((kv_layer.data_ptr(), group), layer_name)
         if owner != layer_name:
-            return  # this layer shares the KV cache of an earlier layer
-        slots = self._slots_on(kv_layer.device)
+            return
+        slots = self._slots_on(kv_layer.device, group)
         tokens_per_block = kv_layer.shape[2]
         rows = kv_layer[slots // tokens_per_block, :, slots % tokens_per_block]
         self._pending[layer_name] = self._copy_to_host(rows)
@@ -706,15 +837,16 @@ class KVDumpConnector(KVConnectorBase_V1):
         self._seen_ptrs = {}
         self._slot_cache = {}
 
-    def _slots_on(self, device: torch.device) -> torch.Tensor:
-        slots = self._slot_cache.get(device)
+    def _slots_on(self, device: torch.device, group: int) -> torch.Tensor:
+        """Slots of all of this step's chunks in `group`'s blocks, on `device`."""
+        slots = self._slot_cache.get((device, group))
         if slots is None:
             flat = np.concatenate(
-                [np.asarray(s.slots, dtype=np.int64) for s in self._step_saves]
+                [np.asarray(s.slots[group], dtype=np.int64) for s in self._step_saves]
             )
             with gpu_sync_allowed():
                 slots = torch.from_numpy(flat).to(device, non_blocking=True)
-            self._slot_cache[device] = slots
+            self._slot_cache[(device, group)] = slots
         return slots
 
     @staticmethod
@@ -782,9 +914,8 @@ class KVDumpConnector(KVConnectorBase_V1):
         layer_names = sorted(job.layers, key=_layer_sort_key)
         offset = 0
         for save in job.saves:
-            num = len(save.slots)
-            rows_slice = slice(offset, offset + num)
-            offset += num
+            rows_slice = slice(offset, offset + save.num_tokens)
+            offset += save.num_tokens
             tensors: dict[str, torch.Tensor] = {}
             kinds: dict[str, str] = {}
             for name in layer_names:
@@ -820,7 +951,7 @@ class KVDumpConnector(KVConnectorBase_V1):
     def _chunk_metadata(
         self, save: ChunkSave, layer_names: list[str], kinds: dict[str, str]
     ) -> dict[str, str]:
-        end = save.start + len(save.slots)
+        end = save.start + save.num_tokens
         prompt_tokens = max(0, min(end, save.num_prompt_tokens) - save.start)
         specs = {
             name: {
@@ -845,7 +976,7 @@ class KVDumpConnector(KVConnectorBase_V1):
             "parent_hash": save.parent_hash,
             "chunk_index": str(save.index),
             "start": str(save.start),
-            "num_tokens": str(len(save.slots)),
+            "num_tokens": str(save.num_tokens),
             "chunk_size": str(self._chunk_size),
             "partial": "1" if save.partial else "0",
             "num_prompt_tokens_in_chunk": str(prompt_tokens),
